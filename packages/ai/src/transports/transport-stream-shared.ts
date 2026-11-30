@@ -232,6 +232,13 @@ export function parseTerminalToolCallArguments(
    * Bounded, content-free diagnostics for a rejected terminal argument buffer. Carried as the
    * error `cause` and mirrored onto the error's `errorCode` / `errorBody` fields so
    * `projectProviderError` surfaces them on the terminal assistant message.
+   *
+   * The digest identifies the buffer without revealing it, so it must not be a bare
+   * function of the content: a published digest would confirm guessed buffers. Hosts
+   * derive it with a per-install secret. The plain digest below is only reached when
+   * no host installs a digest hook at all, which is the standalone-embedding case
+   * where no install-scoped secret exists; a host hook must always return a digest
+   * of its own so the published value never confirms guessed buffers.
    */
   const diagnostics: {
     code: typeof MALFORMED_TOOL_CALL_TERMINAL_ERROR_CODE;
@@ -241,7 +248,10 @@ export function parseTerminalToolCallArguments(
   } = {
     code: MALFORMED_TOOL_CALL_TERMINAL_ERROR_CODE,
     argumentChars: text?.length ?? 0,
-    argumentHash: text === undefined ? "" : shortHash(text),
+    argumentHash:
+      text === undefined
+        ? ""
+        : (getAiTransportHost().hashDiagnosticValue?.(text) ?? shortHash(text)),
     repairAttempted: repairStringLiterals,
   };
   const error = new Error(errorMessage, { cause: diagnostics });
@@ -623,6 +633,60 @@ type TransportFailureDiagnostic = {
   incompleteReason?: string;
 };
 
+/** Argument hashes are base-36 digests; anything else is not an OpenClaw digest. */
+const TOOL_CALL_ARGUMENT_HASH_PATTERN = /^[0-9a-z]{1,14}$/u;
+
+/**
+ * Bounded, content-free diagnostics for a rejected terminal tool-call argument buffer.
+ * `parseTerminalToolCallArguments` attaches them to the error `cause` and mirrors them
+ * onto `errorBody`. Only the typed fields are surfaced, and only for the malformed
+ * tool-call code, so argument text and provider prose never reach the log here.
+ */
+function readToolCallArgumentDiagnostics(
+  cause: Record<string, unknown> | undefined,
+  errorBody: unknown,
+): { argumentChars?: number; argumentHash?: string; repairAttempted?: boolean } {
+  const diagnostics =
+    cause?.code === MALFORMED_TOOL_CALL_TERMINAL_ERROR_CODE
+      ? cause
+      : readToolCallArgumentDiagnosticsBody(errorBody);
+  if (!diagnostics) {
+    return {};
+  }
+  const argumentChars = diagnostics.argumentChars;
+  const argumentHash = diagnostics.argumentHash;
+  const repairAttempted = diagnostics.repairAttempted;
+  const bounded: { argumentChars?: number; argumentHash?: string; repairAttempted?: boolean } = {};
+  if (typeof argumentChars === "number" && Number.isFinite(argumentChars) && argumentChars >= 0) {
+    bounded.argumentChars = Math.trunc(argumentChars);
+  }
+  if (typeof argumentHash === "string" && TOOL_CALL_ARGUMENT_HASH_PATTERN.test(argumentHash)) {
+    bounded.argumentHash = argumentHash;
+  }
+  if (typeof repairAttempted === "boolean") {
+    bounded.repairAttempted = repairAttempted;
+  }
+  return bounded;
+}
+
+/** Read the mirrored diagnostics copy when the error `cause` did not survive the throw. */
+function readToolCallArgumentDiagnosticsBody(
+  errorBody: unknown,
+): Record<string, unknown> | undefined {
+  if (
+    typeof errorBody !== "string" ||
+    !errorBody.includes(MALFORMED_TOOL_CALL_TERMINAL_ERROR_CODE)
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = asOptionalRecord(JSON.parse(errorBody));
+    return parsed?.code === MALFORMED_TOOL_CALL_TERMINAL_ERROR_CODE ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Assign terminal fields and record silent transport failures before partial-call cleanup. */
 export function assignTransportErrorDetails(
   output: AssistantMessage,
@@ -641,7 +705,7 @@ export function assignTransportErrorDetails(
         asOptionalRecord(record?.error) ??
         asOptionalRecord(response?.error) ??
         asOptionalRecord(asOptionalRecord(record?.payload)?.error);
-      const metadata: Record<string, string | number | undefined> = {
+      const metadata: Record<string, string | number | boolean | undefined> = {
         provider: output.provider,
         model: output.model,
         name: readTransportDiagnosticLabel(record?.name),
@@ -657,6 +721,7 @@ export function assignTransportErrorDetails(
         responseId: readTransportDiagnosticLabel(
           record?.responseId ?? response?.id ?? output.responseId,
         ),
+        ...readToolCallArgumentDiagnostics(cause, record?.errorBody),
       };
       for (const key in metadata) {
         if (metadata[key] === undefined) {
